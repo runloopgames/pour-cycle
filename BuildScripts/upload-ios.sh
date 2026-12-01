@@ -15,6 +15,10 @@ mkdir -p "$appstore_key_dir"
 printf '%s' "$APP_STORE_PRIVATE_KEY_B64" | openssl base64 -d -A > "$appstore_key_file"
 chmod 600 "$appstore_key_file"
 
-xcrun altool --upload-app --type ios --file "$UNITY_PLAYER_PATH" --apiKey "$APP_STORE_KEY_ID" --apiIssuer "$APP_STORE_ISSUER_ID" --apple-id "$APP_STORE_APPLE_ID"
-
-echo "Upload completed successfully. Apple processing must finish before the build appears in TestFlight."
+if xcrun altool --upload-app --type ios --file "$UNITY_PLAYER_PATH" --apiKey "$APP_STORE_KEY_ID" --apiIssuer "$APP_STORE_ISSUER_ID" --apple-id "$APP_STORE_APPLE_ID"; then
+  echo "Upload completed successfully. Apple processing must finish before the build appears in TestFlight."
+else
+  upload_status=$?
+  echo "App Store Connect upload failed with exit code ${upload_status}." >&2
+  exit "$upload_status"
+fi
