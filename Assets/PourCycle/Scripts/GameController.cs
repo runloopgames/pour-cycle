@@ -6,6 +6,7 @@ using UnityEngine.EventSystems;
 using TMPro;
 namespace PourCycle {
  public sealed class GameController : MonoBehaviour {
+  const string RunloopBadgeKey="PourCycle.RunloopBadgeLevel";
   enum ScreenMode { MainMenu, Gameplay, Settings, Pause, Result }
   public bool Preview04Mode=true; public bool DebugMode=false; [Range(.18f,.28f)] public float SelectDuration=.23f; public CarouselController Carousel=>carousel;
   public LevelConfig[] Levels=LevelConfig.Defaults();
@@ -32,6 +33,7 @@ namespace PourCycle {
 #if UNITY_ANDROID || UNITY_EDITOR
   IPlayTrialService playTrialService;
 #endif
+  RunloopBadgeController badgeController;
   RectTransform safe,board,effects; TextMeshProUGUI timer,status;
   OrderCardView[] cards; CupView[] cups; SelectedItemView selectedView;
   Image selectButton,pourButton,titlePlayButton; RectTransform ring,titleCarousel,titleFoam; RectTransform[] titleIcons,titleCupFills,titleCups,titleFlyers; TextMeshProUGUI[] titleOrders; RectTransform titleFlyer;
@@ -57,6 +59,9 @@ namespace PourCycle {
 #if UNITY_ANDROID || UNITY_EDITOR
    if(GetComponent<PlayTrialLifecycle>()==null)gameObject.AddComponent<PlayTrialLifecycle>();
    playTrialService=new PlayTrialService();
+   badgeController=RunloopBadgeController.Attach(gameObject,RunloopBadgeKey,()=> (int)playTrialService.CheckStatus(),()=>mode==ScreenMode.MainMenu);
+#else
+   badgeController=RunloopBadgeController.Attach(gameObject,RunloopBadgeKey,null,()=>mode==ScreenMode.MainMenu);
 #endif
    hand=new HandednessController();audioFx=gameObject.AddComponent<AudioController>();
    if(Tilt==null)Tilt=gameObject.AddComponent<TiltInputController>();ApplyHandToTilt();
@@ -457,6 +462,7 @@ namespace PourCycle {
 #if UNITY_ANDROID || UNITY_EDITOR
    if(cleared&&!session.Demo)TryCompleteProgressionTrial();
 #endif
+   if(cleared&&!session.Demo)PromoteRunloopBadgeForClear();
    UiFactory.Box(board,"result accent",540,20,1080,40,UiFactory.Lime);
    UiFactory.RoundBox(board,"result card",540,890,1000,720,Color.white);
    UiFactory.LimeSliceIcon(board,120,375,110);UiFactory.CherryIcon(board,960,375,120);
@@ -474,14 +480,26 @@ namespace PourCycle {
 #if UNITY_ANDROID || UNITY_EDITOR
   bool TryCompleteProgressionTrial(){
    if(currentLevel!=5||session==null||session.Demo||session.PlayerSales<=session.RivalSales)return false;
-   if(trialCompletionRequested)return true;
+   if(badgeController!=null&&badgeController.CurrentLevel>=(int)RunloopBadgeLevel.Owner)return false;
    PlayTrialStatus status=playTrialService!=null?playTrialService.CheckStatus():PlayTrialStatus.Unknown;
+   if(status==PlayTrialStatus.NotUnderTrial){badgeController?.SyncOwnership();trialCompletionRequested=false;return false;}
    if(status!=PlayTrialStatus.UnderTrial)return false;
-   trialCompletionRequested=true;PlayTrialService.Log("[PlayTrial] LEVEL 5 cleared; stopTrial requested");
-   if(playTrialService.TryStopTrial()){PlayTrialService.Log("[PlayTrial] stopTrial completed");return true;}
-   return false;
+   if(trialCompletionRequested)return true;
+   trialCompletionRequested=true;
+   if(badgeController!=null){badgeController.ShowTrialOwnerPreview(StopTrialAfterOwnerPreview);return true;}
+   return StopTrialAfterOwnerPreview();
+  }
+  bool StopTrialAfterOwnerPreview(){
+   PlayTrialService.Log("[PlayTrial] LEVEL 5 cleared; stopTrial requested");
+   if(playTrialService!=null&&playTrialService.TryStopTrial()){PlayTrialService.Log("[PlayTrial] stopTrial completed");return true;}
+   trialCompletionRequested=false;return false;
   }
 #endif
+  void PromoteRunloopBadgeForClear(){
+   if(badgeController==null||badgeController.CurrentLevel<(int)RunloopBadgeLevel.Owner)return;
+   if(currentLevel>=20)badgeController.PromoteTo(RunloopBadgeLevel.Master);
+   else if(currentLevel>=10)badgeController.PromoteTo(RunloopBadgeLevel.Certified);
+  }
   bool PointerHeld(){return Input.touchCount>0||Input.GetMouseButton(0);}
   void LockResultButtons(){resultInputUnlockAt=Time.unscaledTime+.4f;resultWaitForPointerRelease=PointerHeld();SetResultButtons(false);}
   void SetResultButtons(bool interactable){if(resultButtons==null)return;for(int i=0;i<resultButtons.Length;i++)if(resultButtons[i]!=null)resultButtons[i].enabled=interactable;}
