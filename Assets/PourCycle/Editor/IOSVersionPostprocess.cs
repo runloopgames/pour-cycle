@@ -6,7 +6,7 @@ using UnityEditor.iOS.Xcode;
 
 namespace PourCycle.Editor {
  public static class IOSVersionPostprocess {
-  public const string MarketingVersion="2.1.0";
+  public const string MarketingVersion="2.2.0";
 
   [PostProcessBuild(100)]
   public static void Apply(BuildTarget target,string path){
