@@ -6,6 +6,17 @@ using UnityEngine.EventSystems;
 using TMPro;
 namespace PourCycle {
  public sealed class GameController : MonoBehaviour {
+  [SerializeField] CustomerCheers customerCheers=new CustomerCheers();
+#if UNITY_EDITOR
+  [ContextMenu("Preview/CYCLE")]
+  void PreviewCustomerCycle(){if(Application.isPlaying&&safe!=null)customerCheers.Play(safe,false);}
+  [ContextMenu("Preview/TRIPLE FLOW")]
+  void PreviewTriple(){if(Application.isPlaying&&safe!=null)customerCheers.Play(safe,false,3);}
+  [ContextMenu("Preview/CHAIN 6")]
+  void PreviewChainSix(){if(Application.isPlaying&&safe!=null)customerCheers.Play(safe,false,6);}
+  [ContextMenu("Preview/LEVEL CLEAR")]
+  void PreviewCustomerClear(){if(Application.isPlaying&&safe!=null)customerCheers.Play(safe,true);}
+#endif
   const string RunloopBadgeKey="PourCycle.RunloopBadgeLevel";
   enum ScreenMode { MainMenu, Gameplay, Settings, Pause, Result }
   public bool Preview04Mode=true; public bool DebugMode=false; [Range(.18f,.28f)] public float SelectDuration=.23f; public CarouselController Carousel=>carousel;
@@ -39,7 +50,10 @@ namespace PourCycle {
   Image selectButton,pourButton,titlePlayButton; RectTransform ring,titleCarousel,titleFoam; RectTransform[] titleIcons,titleCupFills,titleCups,titleFlyers; TextMeshProUGUI[] titleOrders; RectTransform titleFlyer;
   ScreenMode mode=ScreenMode.MainMenu; bool busy,ending,resolvingMissed; Rect lastSafe; int sw,sh;
 #if UNITY_ANDROID || UNITY_EDITOR
-  bool trialCompletionRequested;
+  public const string TrialPendingKey="PourCycle.ProgressionTrialCompletionPending";
+  bool trialPending,requestingStop,stopAccepted;
+  float nextStopAttempt;
+  bool HasOwnerBadge=>badgeController!=null&&badgeController.CurrentLevel>=(int)RunloopBadgeLevel.Owner;
 #endif
   LevelConfig currentConfig; BigInteger currentLevel=1;
   public BigInteger CurrentLevel=>currentLevel;
@@ -57,9 +71,11 @@ namespace PourCycle {
 #endif
    LoadControlMode();
 #if UNITY_ANDROID || UNITY_EDITOR
-   if(GetComponent<PlayTrialLifecycle>()==null)gameObject.AddComponent<PlayTrialLifecycle>();
+   var lifecycle=GetComponent<PlayTrialLifecycle>()??gameObject.AddComponent<PlayTrialLifecycle>();
    playTrialService=new PlayTrialService();
    badgeController=RunloopBadgeController.Attach(gameObject,RunloopBadgeKey,()=> (int)playTrialService.CheckStatus(),()=>mode==ScreenMode.MainMenu);
+   trialPending=PlayerPrefs.GetInt(TrialPendingKey,0)==1;
+   lifecycle.Refreshed+=RefreshPendingTrial;
 #else
    badgeController=RunloopBadgeController.Attach(gameObject,RunloopBadgeKey,null,()=>mode==ScreenMode.MainMenu);
 #endif
@@ -72,6 +88,9 @@ namespace PourCycle {
    foreach(var level in Levels)if(level!=null&&level.HoldCapacity<=0)level.HoldCapacity=LevelConfig.DefaultHoldCapacity(level.LevelNumber);
    if(FindObjectOfType<EventSystem>()==null)new GameObject("EventSystem",typeof(EventSystem),typeof(StandaloneInputModule));
    DrawMainMenu();
+#if UNITY_ANDROID || UNITY_EDITOR
+   if(trialPending)RefreshPendingTrial(playTrialService.CheckStatus());
+#endif
   }
   void LoadControlMode(){
    if(!PlayerPrefs.HasKey(ControlModeKey)&&PlayerPrefs.HasKey(LegacyIOSControlModeKey)){
@@ -91,20 +110,22 @@ namespace PourCycle {
    else StartLevel(1);
   }
   public void StartPractice(){
-   StopAllCoroutines();CancelPourPress();resolvingChain=false;busy=false;ending=false;resolvingMissed=false;
 #if UNITY_ANDROID || UNITY_EDITOR
-   trialCompletionRequested=false;
+   if(!CanStartTrialSession())return;
 #endif
+   StopAllCoroutines();CancelPourPress();resolvingChain=false;busy=false;ending=false;resolvingMissed=false;
+   customerCheers.Stop();
    notice="";Preview04Mode=true;currentLevel=0;currentConfig=LevelConfig.Practice();mode=ScreenMode.Gameplay;Tilt.Calibrate();
    pour=new PourController(true,currentConfig);session=new SessionController(0,true,currentConfig.TotalCustomers);carousel=new CarouselController(currentConfig.ActiveIngredients);
    patience=new OrderPatienceController(PracticePatienceSeconds);patience.Sync(pour.Orders);DrawGameplay();
   }
   public void StartLevel(int level){StartLevel(new BigInteger(level));}
   public void StartLevel(BigInteger level){
-   StopAllCoroutines();CancelPourPress();resolvingChain=false;busy=false;ending=false;resolvingMissed=false;
 #if UNITY_ANDROID || UNITY_EDITOR
-   trialCompletionRequested=false;
+   if(!CanStartTrialSession())return;
 #endif
+   StopAllCoroutines();CancelPourPress();resolvingChain=false;busy=false;ending=false;resolvingMissed=false;
+   customerCheers.Stop();
    Preview04Mode=false;currentLevel=BigInteger.Max(1,level);currentConfig=ConfigFor(currentLevel);
    notice="";noticeUntil=0;mode=ScreenMode.Gameplay;Tilt.Calibrate();
    pour=new PourController(false,currentConfig);session=new SessionController(0,false,currentConfig.TotalCustomers);carousel=new CarouselController(currentConfig.ActiveIngredients);
@@ -120,12 +141,15 @@ namespace PourCycle {
   public void SetDebugMode(bool value){DebugMode=value;Redraw();}
   public void ShowHome(){StopAllCoroutines();CancelPourPress();resolvingChain=false;busy=false;ending=false;currentLevel=1;mode=ScreenMode.MainMenu;DrawMainMenu();}
   void ClearBoard(){
+   customerCheers.Detach(safe);
+   if(mode!=ScreenMode.Gameplay)customerCheers.Stop();
    CancelPourPress();
    if(board!=null){board.gameObject.SetActive(false);Destroy(board.gameObject);}
    if(effects!=null){effects.gameObject.SetActive(false);Destroy(effects.gameObject);}
    board=UiFactory.Rect(safe,"Board",540,960,1080,1920);
    UiFactory.Box(board,"Paper background",540,960,1080,1920,UiFactory.Paper);
    effects=UiFactory.Rect(safe,"Effects",540,960,1080,1920);
+   customerCheers.SetBoard(board);
   }
   void Redraw(){
    if(mode==ScreenMode.MainMenu)DrawMainMenu();
@@ -145,7 +169,12 @@ namespace PourCycle {
    UiFactory.Text(board,"DRINK STAND",400,555,660,66,34,UiFactory.Ink);
    UiFactory.Box(board,"counter accent",400,1134,720,12,UiFactory.Lime);
    DrawTitleOrders();DrawTitleCups();DrawTitleCarousel();DrawTitleFlyer();
-   titlePlayButton=UiFactory.Button(board,"PLAY",900,685,260,108,()=>StartLevel(1));titlePlayButton.color=UiFactory.Lime;titlePlayButton.GetComponentInChildren<TextMeshProUGUI>().fontSize=40;
+#if UNITY_EDITOR
+   titlePlayButton=UiFactory.Button(board,"PLAY",900,685,260,108,()=>StartLevel(testStartLevel));
+#else
+   titlePlayButton=UiFactory.Button(board,"PLAY",900,685,260,108,()=>StartLevel(1));
+#endif
+   titlePlayButton.color=UiFactory.Lime;titlePlayButton.GetComponentInChildren<TextMeshProUGUI>().fontSize=40;
    var practice=UiFactory.Button(board,"PRACTICE",900,830,260,100,()=>StartPractice());practice.color=new Color(.89f,.89f,.83f);practice.GetComponentInChildren<TextMeshProUGUI>().fontSize=34;
    var settings=UiFactory.Button(board,"SETTINGS",900,965,260,100,()=>DrawSettings(false));settings.color=new Color(.89f,.89f,.83f);settings.GetComponentInChildren<TextMeshProUGUI>().fontSize=34;
    UiFactory.Text(board,"Runloop Games™",540,1832,900,34,20,UiFactory.Ink);
@@ -258,6 +287,9 @@ namespace PourCycle {
    if(Time.time<noticeUntil)UiFactory.Text(board,notice,540,1225,800,60,30,UiFactory.Ink);
   }
   void DrawGameplay(){
+#if UNITY_ANDROID || UNITY_EDITOR
+   if(trialPending){ShowHome();return;}
+#endif
    ApplyHandToTilt();
    mode=ScreenMode.Gameplay;ClearBoard();
    UiFactory.Text(board,"POUR CYCLE™",540,62,610,72,50);
@@ -267,14 +299,14 @@ namespace PourCycle {
    cards=new OrderCardView[3];cups=new CupView[3];
    for(int i=0;i<3;i++){cards[i]=new OrderCardView(board,pour.Orders.Slots[i],i);cards[i].Patience(patience.Fraction(i),patience.Seconds(i),session.Demo&&FreezePatienceInPreview,DebugMode);cups[i]=new CupView(board,pour.Orders.Slots[i],i,pour.Orders.Slots[i].Step);}
    ring=carousel.Draw(board,hand);selectedView=new SelectedItemView(board,hand,carousel.Selected,pour.Buffer);
-   selectButton=UiFactory.Button(board,"SELECT",hand.X(915),1580,310,135,()=>SelectWithModifier(Tilt.Modifier));
+   selectButton=UiFactory.Button(board,"SELECT",hand.X(915),1580,310,135,()=>SelectWithModifier(ButtonTilt(selectButton)));
    string pourButtonTitle=IsTiltPourMode?"POUR":"POUR&ON";
    string pourButtonHint=IsTiltPourMode?"TILT POUR / TAP HOLD":"TAP POUR / HOLD RELEASE";
    pourButton=UiFactory.RoundBox(board,pourButtonTitle,hand.X(915),1745,310,135,UiFactory.Grey);pourButton.raycastTarget=true;
    releaseFill=UiFactory.Box(pourButton.transform,"Long press progress",0,128,0,7,new Color(.12f,.76f,.72f));releaseFill.rectTransform.pivot=new Vector2(0,.5f);
    UiFactory.Text(pourButton.transform,pourButtonTitle,155,58,298,72,34);
    UiFactory.Text(pourButton.transform,pourButtonHint,155,103,298,30,16);
-   var input=pourButton.gameObject.AddComponent<PourPressButton>();input.Begin=()=>BeginPourPress(Tilt.Modifier);input.End=EndPourPress;input.Cancel=CancelPourPress;
+   var input=pourButton.gameObject.AddComponent<PourPressButton>();input.Begin=()=>BeginPourPress(ButtonTilt(pourButton));input.End=EndPourPress;input.Cancel=CancelPourPress;
    selectButton.GetComponentInChildren<TextMeshProUGUI>().fontSize=38;pourButton.GetComponentInChildren<TextMeshProUGUI>().fontSize=34;
    status=null;
    if(DebugMode){
@@ -288,6 +320,7 @@ namespace PourCycle {
    if(Time.time<noticeUntil&&notice!="")UiFactory.Text(effects,notice,300,885,420,72,42,UiFactory.Ink);
   }
   void Update(){
+   customerCheers.Tick();
    ApplyHandToTilt();
    Fit();
    if(Input.GetKeyDown(KeyCode.F1)&&!busy){DebugMode=!DebugMode;Redraw();}
@@ -304,12 +337,25 @@ namespace PourCycle {
    if(!busy && !practice && !resolvingMissed){bool[] expiredSlots=new bool[3];bool expired=false;for(int i=0;i<3;i++)if(!pour.Orders.Slots[i].Complete && patience.Expired(i)){expiredSlots[i]=true;expired=true;}
     if(expired){StartCoroutine(ResolveMissed(expiredSlots));return;}}
    timer.text="SALES "+session.PlayerSales+"     RIVAL "+session.RivalSales;
+#if UNITY_EDITOR
+   if(Tilt.Modifier)timer.text+="   TILT ON";
+#if UNITY_EDITOR_WIN
+   else if(Tilt.ShiftPending)timer.text+="   TILT READY";
+#endif
+#endif
    if(status!=null)status.text=Time.time<noticeUntil?notice:
     IsTiltPourMode?(PourInputActive?(Tilt.PourModifier?"POUR TILT ON":"POUR ARMED"):"TILT SELECT / HOLD POUR"):
     Tilt.Modifier?"TILT ON / BACK + HOLD":"UPRIGHT / SELECT + POUR";
    for(int i=0;i<3;i++)cards[i].Patience(patience.Fraction(i),patience.Seconds(i),practice,DebugMode);
-   if(Input.GetKeyDown(KeyCode.A)||Input.GetKeyDown(KeyCode.RightArrow))SelectWithModifier(Tilt.Modifier);
-   if(!PourInputActive&&!busy&&(Input.GetKeyDown(KeyCode.Space)||Input.GetKeyDown(KeyCode.Return))){BeginPourPress(Tilt.Modifier);keyboardPour=true;pourKey=Input.GetKeyDown(KeyCode.Space)?KeyCode.Space:KeyCode.Return;}
+#if UNITY_EDITOR_WIN && UNITY_EDITOR
+   Tilt.SampleKeys();
+   bool selectDown=Tilt.SelectPressed,spaceDown=Tilt.SpacePressed;
+   if(selectDown||spaceDown||Input.GetKeyDown(KeyCode.RightArrow)||Input.GetKeyDown(KeyCode.Return))Tilt.ClearPendingShift();
+#else
+   bool selectDown=Input.GetKeyDown(KeyCode.A),spaceDown=Input.GetKeyDown(KeyCode.Space);
+#endif
+   if(selectDown||Input.GetKeyDown(KeyCode.RightArrow))SelectWithModifier(Tilt.Modifier);
+   if(!PourInputActive&&!busy&&(spaceDown||Input.GetKeyDown(KeyCode.Return))){BeginPourPress(Tilt.Modifier);keyboardPour=true;pourKey=spaceDown?KeyCode.Space:KeyCode.Return;}
    if(IsTiltPourMode)UpdateTiltPour();else UpdateClassicPour();
    if(Input.GetKeyDown(KeyCode.Escape)&&!busy)DrawPause();
   }
@@ -326,18 +372,52 @@ namespace PourCycle {
    busy=false;resolvingMissed=false;if(session.CustomersFinished)ShowResult();
   }
   IEnumerator EndLevelSafely(){ending=true;float wait=0;while(busy&&(resolvingMissed||resolvingChain||wait<.5f)){wait+=Time.deltaTime;yield return null;}StopAllCoroutines();CancelPourPress();resolvingChain=false;busy=false;ShowResult();}
+  bool KeyboardPourEnded(){
+   if(!keyboardPour)return false;
+#if UNITY_EDITOR_WIN && UNITY_EDITOR
+   if(pourKey==KeyCode.Space)return Tilt.SpaceReleased;
+#endif
+   return Input.GetKeyUp(pourKey);
+  }
+  bool ClassicTilt(){
+#if UNITY_EDITOR
+   // Keep a Shift-started HOLD when both keys are released in the same frame.
+   if(pourGesture.Active&&pourGesture.Tilted)return true;
+#endif
+   return Tilt.Modifier;
+  }
+#if UNITY_EDITOR_WIN && UNITY_EDITOR
+  bool simulatorShiftPour;
+#endif
+  bool ButtonTilt(Image button){
+#if UNITY_EDITOR_WIN && UNITY_EDITOR
+   bool down=Tilt.Modifier;
+   bool pending=Tilt.SampleSimulatorShift(down,true);
+   bool captured=PourSimulatorInput.Consume(button.rectTransform)||pending;
+   if(button==pourButton&&!PourInputActive)simulatorShiftPour=captured;
+   bool tilted=captured||down;
+   Debug.Log($"[PourCycle] {button.name} mode={controlMode} captured={captured} tilt={tilted} busy={busy}");
+   return tilted;
+#else
+   return Tilt.Modifier;
+#endif
+  }
   void UpdateClassicPour(){
    if(pourGesture.Active){
-    var action=pourGesture.Tick(Time.unscaledDeltaTime,Tilt.Modifier);if(releaseFill!=null)releaseFill.rectTransform.sizeDelta=new Vector2(310*pourGesture.Progress,7);
+    var action=pourGesture.Tick(Time.unscaledDeltaTime,ClassicTilt());if(releaseFill!=null)releaseFill.rectTransform.sizeDelta=new Vector2(310*pourGesture.Progress,7);
     if(action==PourAction.Release)ReleaseBuffer();
-    else if(keyboardPour&&Input.GetKeyUp(pourKey))EndPourPress();
+    else if(KeyboardPourEnded())EndPourPress();
    }else if(releaseFill!=null)releaseFill.rectTransform.sizeDelta=new Vector2(0,7);
   }
   void UpdateTiltPour(){
    if(tiltPourGesture.Active){
-    if(tiltPourGesture.Tick(Time.unscaledDeltaTime,Tilt.PourModifier))PourWithModifier(false);
+    bool pouring=Tilt.PourModifier;
+#if UNITY_EDITOR_WIN && UNITY_EDITOR
+    pouring|=simulatorShiftPour;
+#endif
+    if(tiltPourGesture.Tick(Time.unscaledDeltaTime,pouring))PourWithModifier(false);
     if(releaseFill!=null)releaseFill.rectTransform.sizeDelta=new Vector2(310*tiltPourGesture.Progress,7);
-    if(keyboardPour&&Input.GetKeyUp(pourKey))EndPourPress();
+    if(KeyboardPourEnded())EndPourPress();
    }else if(releaseFill!=null)releaseFill.rectTransform.sizeDelta=new Vector2(0,7);
   }
   public void SelectWithModifier(bool back){if(mode!=ScreenMode.Gameplay||busy||ending||session.Ended||PourInputActive)return;carousel.Step(back);audioFx.Play("select");DrawGameplay();StartCoroutine(Flash(selectButton));}
@@ -354,22 +434,32 @@ namespace PourCycle {
    keyboardPour=false;pourGesture.Begin(modifier,ReleaseHoldSeconds);
   }
   public void EndPourPress(){
+#if UNITY_EDITOR_WIN && UNITY_EDITOR
+   bool shiftClick=simulatorShiftPour;
+   simulatorShiftPour=false;
+#endif
    if(IsTiltPourMode){
     var tiltAction=tiltPourGesture.End();keyboardPour=false;if(releaseFill!=null)releaseFill.rectTransform.sizeDelta=new Vector2(0,7);
+#if UNITY_EDITOR_WIN && UNITY_EDITOR
+    if(shiftClick&&tiltAction==PourAction.Hold){PourWithModifier(false);return;}
+#endif
     if(tiltAction==PourAction.Release)ReleaseBuffer();else if(tiltAction==PourAction.Hold)PourWithModifier(true);
     return;
    }
-   if(pourGesture.Active&&pourGesture.Tilted!=Tilt.Modifier){CancelPourPress();return;}
+   if(pourGesture.Active&&pourGesture.Tilted!=ClassicTilt()){CancelPourPress();return;}
    var action=pourGesture.End();keyboardPour=false;
    if(releaseFill!=null)releaseFill.rectTransform.sizeDelta=new Vector2(0,7);
    if(action==PourAction.Release)ReleaseBuffer();else if(action==PourAction.Pour||action==PourAction.Hold)PourWithModifier(action==PourAction.Hold);
   }
   public void CancelPourPress(){pourGesture.Cancel();
+#if UNITY_EDITOR_WIN && UNITY_EDITOR
+   simulatorShiftPour=false;
+#endif
    tiltPourGesture.Cancel();
    keyboardPour=false;if(releaseFill!=null)releaseFill.rectTransform.sizeDelta=new Vector2(0,7);}
   void OnApplicationFocus(bool focused){if(!focused)CancelPourPress();}
   void OnApplicationPause(bool paused){if(paused)CancelPourPress();}
-  void OnDisable(){CancelPourPress();}
+  void OnDisable(){customerCheers.Stop();CancelPourPress();}
   public void ReleaseBuffer(){
    if(mode!=ScreenMode.Gameplay||busy||ending||session.Ended)return;
    if(pour.Buffer.Count<=0){StartCoroutine(Flash(pourButton));return;}
@@ -402,6 +492,7 @@ namespace PourCycle {
    int salesBonus=currentConfig.ChainSalesBonus(length);
    for(int i=0;i<3;i++)if(pour.Orders.Slots[i].Complete)session.RecordSales(currentConfig.BaseValueForSteps(pour.Orders.Slots[i].Recipe.Length),salesBonus);
    DrawGameplay();ChainLabel(length,true,completed,bonus);
+   customerCheers.Play(safe,false,length);
    if(completed>0){audioFx.Play("complete",Mathf.Max(0,completed-1));yield return BounceCompletedCups();yield return new WaitForSeconds(.43f);}
    else{audioFx.Play("select");yield return new WaitForSeconds(.65f);}
    for(int i=0;i<3;i++)if(pour.Orders.Slots[i].Complete&&ShouldReplaceOrders())pour.Orders.Replace(i);
@@ -447,6 +538,7 @@ namespace PourCycle {
     UiFactory.Text(banner,title,525,44,1030,84,r.Completed==3?37:44);
    }
    if(r.Completed>0){
+    customerCheers.Play(safe,false,r.Completed);
     yield return BounceCompletedCups();
     bool[] replaced=new bool[3];for(int i=0;i<3;i++)replaced[i]=pour.Orders.Slots[i].Complete;
     for(float t=0;t<.15f;t+=Time.deltaTime){for(int i=0;i<3;i++)if(replaced[i]){float x=190+350*i+t/.15f*1150;cards[i].Root.anchoredPosition=new Vector2(x,-245);cups[i].Root.anchoredPosition=new Vector2(x,-610);}yield return null;}
@@ -457,6 +549,7 @@ namespace PourCycle {
    busy=false;if(session.CustomersFinished)ShowResult();
   }
   void ShowResult(){
+   bool enteringResult=mode!=ScreenMode.Result;
    mode=ScreenMode.Result;ending=false;ClearBoard();
    bool cleared=session.Demo||session.PlayerSales>session.RivalSales;
 #if UNITY_ANDROID || UNITY_EDITOR
@@ -476,24 +569,111 @@ namespace PourCycle {
    if(hasNext){var next=UiFactory.Button(board,"NEXT LEVEL",540,1375,360,125,()=>StartLevel(currentLevel+1));next.color=UiFactory.Lime;next.GetComponentInChildren<TextMeshProUGUI>().fontSize=36;resultButtons[buttonIndex++]=next.GetComponent<PointerDownButton>();}
    var title=UiFactory.Button(board,"TITLE",540,hasNext?1545:1485,360,125,()=>ShowHome());title.color=new Color(.89f,.89f,.83f);title.GetComponentInChildren<TextMeshProUGUI>().fontSize=36;resultButtons[buttonIndex++]=title.GetComponent<PointerDownButton>();
    LockResultButtons();
+   if(enteringResult&&cleared&&!session.Demo)customerCheers.Play(safe,true);
   }
 #if UNITY_ANDROID || UNITY_EDITOR
-  bool TryCompleteProgressionTrial(){
-   if(currentLevel!=5||session==null||session.Demo||session.PlayerSales<=session.RivalSales)return false;
-   if(badgeController!=null&&badgeController.CurrentLevel>=(int)RunloopBadgeLevel.Owner)return false;
-   PlayTrialStatus status=playTrialService!=null?playTrialService.CheckStatus():PlayTrialStatus.Unknown;
-   if(status==PlayTrialStatus.NotUnderTrial){badgeController?.SyncOwnership();trialCompletionRequested=false;return false;}
-   if(status!=PlayTrialStatus.UnderTrial)return false;
-   if(trialCompletionRequested)return true;
-   trialCompletionRequested=true;
-   if(badgeController!=null){badgeController.ShowTrialOwnerPreview(StopTrialAfterOwnerPreview);return true;}
-   return StopTrialAfterOwnerPreview();
+  void TryCompleteProgressionTrial(){
+   // Called only for a non-practice win. Redrawing the result is not a new completion.
+   if(currentLevel!=5||HasOwnerBadge||trialPending)return;
+   trialPending=true;
+   PlayerPrefs.SetInt(TrialPendingKey,1);
+   PlayerPrefs.Save();
+   var status=playTrialService.CheckStatus();
+   if(status==PlayTrialStatus.UnderTrial&&badgeController!=null){
+    badgeController.ShowTrialOwnerPreview(StopTrialAfterOwnerPreview);
+    return;
+   }
+   RefreshPendingTrial(status);
+  }
+  bool CanStartTrialSession(){
+   if(trialPending)ResolveTrial(playTrialService.CheckStatus(),true);
+   return !trialPending&&!requestingStop;
   }
   bool StopTrialAfterOwnerPreview(){
-   PlayTrialService.Log("[PlayTrial] LEVEL 5 cleared; stopTrial requested");
-   if(playTrialService!=null&&playTrialService.TryStopTrial()){PlayTrialService.Log("[PlayTrial] stopTrial completed");return true;}
-   trialCompletionRequested=false;return false;
+   if(!trialPending)return false;
+   return ResolveTrial(playTrialService.CheckStatus(),true);
   }
+  void RefreshPendingTrial(PlayTrialStatus status){
+   if(trialPending)ResolveTrial(status,false);
+  }
+  bool ResolveTrial(PlayTrialStatus status,bool userAction){
+   if(HasOwnerBadge||status==PlayTrialStatus.NotUnderTrial){
+    trialPending=false;
+    stopAccepted=false;
+    PlayerPrefs.DeleteKey(TrialPendingKey);
+    PlayerPrefs.Save();
+    badgeController?.SyncOwnership();
+    // Dismiss any stale preview. Its callback sees trialPending=false.
+    if(badgeController!=null&&badgeController.TrialPreviewVisible)badgeController.ConfirmTrialPreview();
+    return false;
+   }
+   if(status!=PlayTrialStatus.UnderTrial||requestingStop)return false;
+   if(badgeController!=null&&badgeController.TrialPreviewVisible)return false;
+   // Returning from Play must not reopen the purchase flow in a loop.
+   if(stopAccepted&&!userAction)return false;
+   if(Time.realtimeSinceStartup<nextStopAttempt)return false;
+   requestingStop=true;
+   nextStopAttempt=Time.realtimeSinceStartup+2f;
+   // A successful request does not establish ownership.
+   try{stopAccepted=playTrialService.TryStopTrial();return stopAccepted;}
+   finally{requestingStop=false;}
+  }
+#if UNITY_EDITOR
+  int testStartLevel=1;
+  bool showLevelTestSelector;
+  void OnGUI(){
+   if(mode!=ScreenMode.MainMenu&&!(mode==ScreenMode.Result&&trialPending))return;
+   int previousDepth=GUI.depth;
+   GUI.depth=-2000;
+   try{DrawTestLevelSelector();}
+   finally{GUI.depth=previousDepth;}
+  }
+  void DrawTestLevelSelector(){
+   // Elite's selector, placed below the title preview to avoid the top-right BADGE.
+   float margin=Mathf.Clamp(Screen.width*.025f,14f,34f);
+   float h=Mathf.Clamp(Screen.height*.075f,52f,72f);
+   float right=Screen.width-margin;
+   float resetH=Mathf.Clamp(h*.72f,38f,52f);
+   float y=mode==ScreenMode.Result?Mathf.Clamp(Screen.height*.035f,20f,42f):
+    Mathf.Min(Screen.height*.76f,Screen.height*.93f-h-resetH-8f);
+   var style=new GUIStyle(GUI.skin.button){fontStyle=FontStyle.Bold};
+   int smallFont=Mathf.RoundToInt(Mathf.Clamp(Screen.height*.024f,15f,22f));
+   style.fontSize=smallFont;
+   if(!showLevelTestSelector){
+    float tab=Mathf.Clamp(Screen.width*.06f,44f,72f);
+    if(GUI.Button(new Rect(right-tab,y,tab,Mathf.Clamp(h*.72f,34f,46f)),"LV",style))showLevelTestSelector=true;
+    return;
+   }
+   float width=Screen.height>=Screen.width?Mathf.Min(Screen.width*.9f,460f):Mathf.Min(Screen.width*.42f,560f);
+   float x=right-width,step=width*.16f;
+   style.fontSize=Mathf.Min(Mathf.RoundToInt(Mathf.Clamp(Screen.height*.032f,20f,30f)),Mathf.FloorToInt(width*.052f));
+   if(GUI.Button(new Rect(x,y,step,h),"-5",style))testStartLevel=Mathf.Max(1,testStartLevel-5);
+   if(GUI.Button(new Rect(x+step,y,step,h),"-1",style))testStartLevel=Mathf.Max(1,testStartLevel-1);
+   if(GUI.Button(new Rect(x+2*step,y,width-4*step,h),"TEST LV "+testStartLevel,style))showLevelTestSelector=false;
+   if(GUI.Button(new Rect(right-2*step,y,step,h),"+1",style))testStartLevel=Mathf.Min(99,testStartLevel+1);
+   if(GUI.Button(new Rect(right-step,y,step,h),"+5",style))testStartLevel=Mathf.Min(99,testStartLevel+5);
+   if(!trialPending&&!PlayerPrefs.HasKey(TrialPendingKey))return;
+   float resetW=Mathf.Clamp(width*.42f,150f,220f);
+   style.fontSize=smallFont;
+   if(GUI.Button(new Rect(right-resetW,y+h+8f,resetW,resetH),"TRIAL RESET",style))ResetTrialPending();
+  }
+  [UnityEditor.MenuItem("POUR CYCLE/Reset Trial Pending (Editor only)")]
+  static void ResetTrialPending(){
+   PlayerPrefs.DeleteKey(TrialPendingKey);
+   PlayerPrefs.Save();
+   foreach(var game in FindObjectsOfType<GameController>(true)){
+    game.trialPending=false;
+    game.requestingStop=false;
+    game.stopAccepted=false;
+    game.nextStopAttempt=0;
+    game.showLevelTestSelector=false;
+    if(game.badgeController!=null&&game.badgeController.TrialPreviewVisible)game.badgeController.ConfirmTrialPreview();
+    // Redraw() on the old LEVEL 5 result would evaluate the same win again.
+    if(Application.isPlaying&&game.isActiveAndEnabled&&game.safe!=null)game.ShowHome();
+   }
+   Debug.Log("[PlayTrial] Editor reset: pending key removed="+!PlayerPrefs.HasKey(TrialPendingKey));
+  }
+#endif
 #endif
   void PromoteRunloopBadgeForClear(){
    if(badgeController==null||badgeController.CurrentLevel<(int)RunloopBadgeLevel.Owner)return;
